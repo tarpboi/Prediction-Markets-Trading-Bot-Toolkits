@@ -14,6 +14,11 @@ bot:
   # the funder is: proxy (email login), safe (browser wallet) or deposit_wallet.
   # signature_type: "safe"
 
+  # Optional Polymarket CLOB V2 builder attribution code (0x-prefixed bytes32).
+  # Defaults to all-zero (disabled) when unset. Can also be set via PM_BUILDER_CODE
+  # or POLYMARKET_BUILDER_CODE environment variables.
+  # builder_code: ""
+
   # Optional: pre-issued CLOB API credentials (L2 auth), all three or none.
   # If unset, a live run creates or derives them with an L1 signature on startup.
   # api_key: ""

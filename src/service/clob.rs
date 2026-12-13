@@ -314,6 +314,7 @@ pub struct ClobClient {
     funder: Address,
     exchange: ExchangeConfig,
     signature_type: SignatureType,
+    builder_code: B256,
     configured_creds: Option<(String, String, String)>,
     creds: OnceCell<ApiCreds>,
     version_checked: OnceCell<()>,
@@ -324,6 +325,8 @@ impl ClobClient {
         cfg.exchange.ensure_clob_v2()?;
         let pk = parse_private_key(&cfg.credentials.private_key)
             .context("loading private key")?;
+        let builder_code = parse_builder_code(cfg.credentials.builder_code.as_deref())
+            .context("loading builder_code")?;
         let signer = PrivateKeySigner::from_bytes(&B256::from(pk))
             .context("creating EOA signer from private key")?;
         let (funder, signature_type) = resolve_wallet(
@@ -349,6 +352,7 @@ impl ClobClient {
             funder,
             exchange: cfg.exchange.clone(),
             signature_type,
+            builder_code,
             configured_creds,
             creds: OnceCell::new(),
             version_checked: OnceCell::new(),
@@ -473,7 +477,7 @@ impl ClobClient {
             signatureType: self.signature_type as u8,
             timestamp: U256::from(f.timestamp_ms),
             metadata: B256::ZERO,
-            builder: B256::ZERO,
+            builder: self.builder_code,
         };
         let domain = self.domain_for(params)?;
         let signature = match self.signature_type {
@@ -1014,18 +1018,38 @@ fn order_type_str(t: OrderType) -> &'static str {
     }
 }
 
-fn parse_private_key(raw: &str) -> Result<[u8; 32]> {
-    let trimmed = raw.trim().trim_start_matches("0x");
-    let bytes = hex::decode(trimmed).map_err(|_| anyhow!("private key not valid hex"))?;
+fn parse_hex_bytes32(raw: &str, label: &str, require_prefix: bool) -> Result<[u8; 32]> {
+    let trimmed = raw.trim();
+    let hex_part = if let Some(rest) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        rest
+    } else if require_prefix {
+        bail!("{label} must be a 0x-prefixed 32-byte hex string (66 chars)");
+    } else {
+        trimmed
+    };
+    let bytes = hex::decode(hex_part).map_err(|_| anyhow!("{label} is not valid hex"))?;
     if bytes.len() != 32 {
         return Err(anyhow!(
-            "private key must be 32 bytes (64 hex chars), got {} bytes",
+            "{label} must be 32 bytes (64 hex chars), got {} bytes",
             bytes.len()
         ));
     }
     let mut out = [0u8; 32];
     out.copy_from_slice(&bytes);
     Ok(out)
+}
+
+fn parse_private_key(raw: &str) -> Result<[u8; 32]> {
+    parse_hex_bytes32(raw, "private key", false)
+}
+
+/// Parses an optional Polymarket CLOB V2 `bytes32` builder attribution code.
+/// Defaults to `B256::ZERO` when unset or empty; rejects malformed values.
+pub fn parse_builder_code(raw: Option<&str>) -> Result<B256> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(B256::ZERO);
+    };
+    Ok(B256::from(parse_hex_bytes32(val, "builder_code", true)?))
 }
 
 // --- minimal HMAC-SHA256 ----------------------------------------------------
@@ -1261,6 +1285,48 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(signed.signature, SDK_V3_SIGNATURE);
+    }
+
+    #[test]
+    fn builder_code_defaults_to_zero_and_validates_bytes32() {
+        assert_eq!(parse_builder_code(None).unwrap(), B256::ZERO);
+        assert_eq!(parse_builder_code(Some("   ")).unwrap(), B256::ZERO);
+
+        let sample = format!("0x{}", "1a".repeat(32));
+        let upper = format!("0X{}", "1A".repeat(32));
+        let parsed = parse_builder_code(Some(&sample)).unwrap();
+        assert_ne!(parsed, B256::ZERO);
+        assert_eq!(parse_builder_code(Some(&upper)).unwrap(), parsed);
+
+        assert!(parse_builder_code(Some(&"1a".repeat(32))).is_err());
+        assert!(parse_builder_code(Some("0x1234")).is_err());
+        assert!(parse_builder_code(Some(&format!("0x{}", "zz".repeat(32)))).is_err());
+    }
+
+    #[tokio::test]
+    async fn builder_code_propagates_to_order_and_changes_digest() {
+        let mut cfg: AppConfig =
+            serde_json::from_str(include_str!("../../config.json")).unwrap();
+        cfg.credentials.private_key = KEY.to_string();
+        let expected_hex = format!("0x{}", "22".repeat(32));
+        cfg.credentials.builder_code = Some(expected_hex.clone());
+
+        let with_builder = ClobClient::new(&cfg)
+            .unwrap()
+            .sign_fields(&fields(Side::Buy, 0), &params(false, false))
+            .await
+            .unwrap();
+        let baseline = client("", None)
+            .sign_fields(&fields(Side::Buy, 0), &params(false, false))
+            .await
+            .unwrap();
+
+        assert_eq!(baseline.builder, format!("0x{}", "00".repeat(32)));
+        assert_eq!(with_builder.builder, expected_hex);
+        assert_ne!(with_builder.signature, baseline.signature);
+
+        cfg.credentials.builder_code = Some("invalid-builder-code".to_string());
+        assert!(ClobClient::new(&cfg).is_err());
     }
 
     #[tokio::test]

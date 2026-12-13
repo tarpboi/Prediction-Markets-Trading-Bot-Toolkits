@@ -558,6 +558,9 @@ pub struct Credentials {
     /// Polymarket wallet type when `funder_address` isn't the signer: proxy, safe
     /// or deposit_wallet.
     pub signature_type: Option<String>,
+    /// Optional Polymarket CLOB V2 builder attribution (`0x`-prefixed bytes32).
+    /// Defaults to unset (`0x00...00`).
+    pub builder_code: Option<String>,
     pub predict_api_key: Option<String>,
     pub predict_account: Option<String>,
 }
@@ -576,6 +579,7 @@ struct CredentialsBot {
     api_secret: Option<String>,
     api_passphrase: Option<String>,
     signature_type: Option<String>,
+    builder_code: Option<String>,
     predict_api_key: Option<String>,
     predict_account: Option<String>,
 }
@@ -603,6 +607,7 @@ impl AppConfig {
                 api_secret: parsed.bot.api_secret,
                 api_passphrase: parsed.bot.api_passphrase,
                 signature_type: parsed.bot.signature_type,
+                builder_code: parsed.bot.builder_code,
                 predict_api_key: parsed.bot.predict_api_key,
                 predict_account: parsed.bot.predict_account,
             };
@@ -617,6 +622,13 @@ impl AppConfig {
         }
         if let Ok(kind) = std::env::var("PM_SIGNATURE_TYPE") {
             cfg.credentials.signature_type = Some(kind);
+        }
+        if let Some(code) = ["PM_BUILDER_CODE", "POLYMARKET_BUILDER_CODE", "POLY_BUILDER_CODE"]
+            .into_iter()
+            .find_map(|k| std::env::var(k).ok())
+        {
+            let trimmed = code.trim();
+            cfg.credentials.builder_code = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
         if let Ok(key) = std::env::var("PM_API_KEY") {
             cfg.credentials.api_key = Some(key);

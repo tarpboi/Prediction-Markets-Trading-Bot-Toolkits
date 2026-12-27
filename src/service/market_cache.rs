@@ -67,7 +67,10 @@ impl MarketCache {
     /// Resolve a CLOB token id (either YES or NO leg) to its full market info.
     /// First consults the in-memory token-index; on miss, queries Gamma.
     pub async fn by_token_id(&self, token_id: &str) -> Result<MarketInfo> {
-        if let Some(slug) = self.token_index.read().get(token_id).cloned() {
+        // Drop the index guard before peeking at the entries: insert takes the
+        // same two locks in the opposite order.
+        let slug = self.token_index.read().get(token_id).cloned();
+        if let Some(slug) = slug {
             if let Some(info) = self.peek(&slug) {
                 return Ok(info);
             }
@@ -208,4 +211,54 @@ fn parse_market(m: &serde_json::Value) -> Result<MarketInfo> {
         tags,
         closed,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn info(slug: &str, yes: &str, no: &str) -> MarketInfo {
+        MarketInfo {
+            slug: slug.into(),
+            question: "Q".into(),
+            yes_token_id: yes.into(),
+            no_token_id: no.into(),
+            category: None,
+            tags: Vec::new(),
+            closed: false,
+        }
+    }
+
+    #[test]
+    fn by_token_id_does_not_hold_the_index_lock_while_reading_entries() {
+        let cache = MarketCache::new(Client::new(), "http://127.0.0.1:1");
+        cache.insert(info("slug", "yes", "no"));
+
+        // Keep `entries` locked so the look-up parks inside `peek`.
+        let entries = cache.entries.write();
+        let (started, waiting) = mpsc::channel();
+        let lookup = Arc::clone(&cache);
+        let worker = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                started.send(()).unwrap();
+                lookup.by_token_id("yes").await
+            })
+        });
+        waiting.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+
+        // A concurrent `insert` takes `entries` then `token_index`. If the
+        // look-up still held the index lock while waiting for `entries`, that
+        // writer would deadlock here.
+        let index_free = cache.token_index.try_write().is_some();
+        drop(entries);
+
+        assert!(index_free, "token_index was held while waiting for entries");
+        let resolved = worker.join().unwrap().unwrap();
+        assert_eq!(resolved.slug, "slug");
+    }
 }
